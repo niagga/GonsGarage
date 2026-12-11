@@ -1,16 +1,24 @@
 # GonsGarage - despliegue remoto (plantilla Arnela).
-# Hay que ajustar $SERVER, $USER y $REMOTE_DIR antes de usar.
 #
-# Este script copia el arbol local (backend/, frontend/, etc.) por scp: no hace git.
-# En esta carpeta del repo, ejecutar antes:  git pull
+# Dos modos, y el script elige solo segun lo que encuentre en el servidor:
+#   - git:   el directorio remoto es un checkout git (tiene .git). Hace git pull --ff-only,
+#            despues la guarda y despues el up. No copia nada: el codigo ya esta en el server.
+#            Es el modo de `ggarcia@192.168.1.100:/DATA/AppData/gonsgarage`.
+#   - copia: el directorio remoto no es un checkout git. Copia el arbol local por scp
+#            (backend/, frontend/, etc.) y despues guarda + up. Requiere un usuario con
+#            permiso de escritura (root en un VPS). -Copy fuerza este modo.
+#
+# En esta carpeta del repo, ejecutar antes:  git pull (para el modo copia)
 #
 # Camino recomendado: scripts/deploy-prod.sh en el servidor (git pull + compose + rollback).
-# Este script es la alternativa de emergencia desde tu PC y aplica las MISMAS guardas de
+# Este script es la alternativa desde tu PC y aplica las MISMAS guardas de
 # aislamiento que scripts/deploy-prod.sh (P0-T1: GonsGarage PROD usa su propio `postgres`).
 #
 # Uso:
-#   .\deploy.ps1 -DryRun     # solo guardas + comandos, sin tocar el servidor
-#   .\deploy.ps1             # copia + build + up en el servidor
+#   .\deploy.ps1 -DryRun                                         # solo guardas + comandos, sin red
+#   .\deploy.ps1                                                 # deploy con los valores por defecto
+#   .\deploy.ps1 -RemoteUser ggarcia -IdentityFile C:\ruta\key   # host sin root (modo git)
+#   .\deploy.ps1 -Server 10.0.0.5 -RemoteUser root -Copy         # forzar copia por scp
 #
 # Salida: exit 0 si las guardas pasan (y el deploy termina OK), exit 1 si algo se rechaza.
 #
@@ -24,12 +32,32 @@ param(
 
     # Segundo `-f` opcional para `docker compose` (vacio = solo docker-compose.prod.yml).
     # Un valor que acople Arnela se rechaza; ver deploy/README.md.
-    [string]$ComposeOverride = ""
+    [string]$ComposeOverride = "",
+
+    # Host SSH del servidor de produccion.
+    [string]$Server = "192.168.1.100",
+
+    # Usuario SSH. Necesita escribir en el directorio remoto (modo copia) o ser dueno del
+    # checkout git y estar en el grupo docker (modo git). En `homes` el usuario es ggarcia:
+    # root esta denegado y no hay sudo.
+    [Alias("User")]
+    [string]$RemoteUser = "root",
+
+    # Directorio de deploy en el servidor (contiene docker-compose.prod.yml y .env.prod).
+    [string]$RemoteDir = "/DATA/AppData/gonsgarage",
+
+    # Clave privada SSH. Se pasa como `-i` con IdentitiesOnly=yes para que el servidor no
+    # tenga que adivinar. Sin este parametro se usa la configuracion normal de ssh.
+    [string]$IdentityFile = "",
+
+    # Fuerza el modo copia (scp) aunque el directorio remoto sea un checkout git.
+    [switch]$Copy
 )
 
-$SERVER = "192.168.1.100"
-$USER = "root"
-$REMOTE_DIR = "/DATA/AppData/gonsgarage"
+$SERVER = $Server.Trim()
+$USER = $RemoteUser.Trim()
+$REMOTE_DIR = $RemoteDir.Trim()
+$IDENTITY = $IdentityFile.Trim()
 
 # Politica P0-T1: Postgres propio del stack, sin red Arnela. Vacio por defecto.
 $COMPOSE_OVERRIDE = $ComposeOverride
@@ -156,6 +184,36 @@ COMPOSE_OVERRIDE=$override acopla Arnela. GonsGarage PROD usa Postgres propio (P
     }
 }
 
+# Argumentos comunes de ssh/scp. Se pasan como array (splatting) para que PowerShell no
+# tenga que re-citar nada: un path con espacios o comillas se rompe en PS 5.1.
+$sshOpts = @()
+if ($IDENTITY.Length -gt 0) {
+    $sshOpts += @("-i", $IDENTITY, "-o", "IdentitiesOnly=yes")
+}
+
+# Falla temprano si se pidio una clave que no existe: mejor que el primer ssh falle con
+# un mensaje raro del servidor.
+function Assert-LocalIdentity {
+    if ($IDENTITY.Length -eq 0) {
+        return
+    }
+    if ($IDENTITY -match '\s') {
+        Fail "-IdentityFile=$IDENTITY contiene espacios. PowerShell 5.1 rompe el argumento al pasarlo a ssh: copia la clave a una ruta sin espacios."
+    }
+    if (-not (Test-Path -LiteralPath $IDENTITY)) {
+        Fail "-IdentityFile=$IDENTITY no existe en esta maquina."
+    }
+}
+
+# Falla si el ultimo proceso nativo (ssh/scp) salio con error. Antes los pasos 1-3 de
+# ssh/scp ignoraban $LASTEXITCODE y un fallo de copia terminaba en un up con codigo viejo.
+function Assert-NativeLastExit {
+    param([string]$What)
+    if ($LASTEXITCODE -ne 0) {
+        Fail "$What fallo (exit $LASTEXITCODE). Revisar la salida de arriba; rollback: bash scripts/deploy-prod.sh rollback"
+    }
+}
+
 # El override de red Arnela es legado: no se copia al servidor.
 $items = @(
     "docker-compose.prod.yml",
@@ -175,45 +233,57 @@ Write-Host "=== GonsGarage deploy ===" -ForegroundColor Cyan
 Write-Host ""
 
 Assert-LocalIsolation
+Assert-LocalIdentity
 
 # Comando completo que se ejecuta en el servidor, en este orden:
 #   1. cd al directorio de deploy: la guarda mira archivos relativos, asi que sin el cd
 #      inspecciona el home del usuario de ssh y aborta todo deploy.
-#   2. guarda de aislamiento: corta antes de tocar contenedores si algo no cumple.
-#   3. rebuild + up.
+#   2. (modo git) git pull --ff-only: el pull puede traer otro compose, y la guarda tiene
+#      que mirar el que se va a levantar. Por eso va antes de la guarda y no despues.
+#   3. guarda de aislamiento: corta antes de tocar contenedores si algo no cumple.
+#   4. rebuild + up.
 # Ojo: un here-string de PowerShell NO incluye el salto de linea final, por eso el `n
 # explicito: sin el, el cd queda pegado al `set -eu` de la guarda.
-$remoteCommand = "cd ${REMOTE_DIR}`n" + (Get-RemoteGuardScript) + (ConvertTo-Lf @"
+$composeTail = ConvertTo-Lf @"
 
 docker compose ${composeArgs} --env-file .env.prod up -d --build
-"@)
+"@
+
+$remoteCommandCopy = "cd ${REMOTE_DIR}`n" + (Get-RemoteGuardScript) + $composeTail
+# En modo git el `set -eu` va antes del pull (un pull fallido tiene que abortar el deploy)
+# y la guarda se encola sin su propia linea: el mismo `set -eu` cubre pull + guarda + up.
+$guardForGit = (Get-RemoteGuardScript) -replace "^set -eu`n", ""
+$remoteCommandGit = "cd ${REMOTE_DIR}`n" + (ConvertTo-Lf "set -eu`ngit pull --ff-only origin main`n") + $guardForGit + $composeTail
+
+# Modo de deploy. El probe es una llamada ssh de solo lectura: no crea ni copia nada.
+# Si el directorio remoto es un checkout git, el codigo ya vive en el servidor y copiar el
+# arbol local solo ensuciaria ese checkout (y ademas exigiria escribir ahi).
+function Get-RemoteMode {
+    if ($Copy) {
+        return "copia"
+    }
+    $probe = & ssh @sshOpts "${USER}@${SERVER}" "[ -d '${REMOTE_DIR}/.git' ] && echo GONS_GIT || echo GONS_PLAIN" 2>$null
+    Assert-NativeLastExit "el probe del modo de deploy"
+    if ("$probe" -match "GONS_GIT") {
+        return "git"
+    }
+    return "copia"
+}
 
 if ($DryRun) {
     Write-Host "[DryRun] Guarda local OK." -ForegroundColor Yellow
     Write-Host ""
-    Write-Host "[DryRun] Comando completo que se enviaria a ${USER}@${SERVER}:" -ForegroundColor Yellow
-    Write-Host $remoteCommand
+    Write-Host "[DryRun] Modo: se detecta en el servidor ([ -d .git ]). Se muestran los dos comandos." -ForegroundColor Yellow
+    Write-Host "[DryRun] Comando si el directorio remoto NO es un checkout git (se copia el arbol local):" -ForegroundColor Yellow
+    Write-Host $remoteCommandCopy
+    Write-Host ""
+    Write-Host "[DryRun] Comando si ES un checkout git (git pull, sin copiar nada):" -ForegroundColor Yellow
+    Write-Host $remoteCommandGit
     Write-Host ""
     Write-Host "[DryRun] Nada se copio ni se ejecuto en ${USER}@${SERVER}." -ForegroundColor Yellow
     exit 0
 }
 
-Write-Host "[1/4] Crear directorio remoto..." -ForegroundColor Yellow
-ssh "${USER}@${SERVER}" "mkdir -p ${REMOTE_DIR}"
-
-Write-Host "[2/4] Copiar artefactos..." -ForegroundColor Yellow
-foreach ($item in $items) {
-    $localPath = Join-Path $PSScriptRoot $item
-    if (Test-Path $localPath) {
-        Write-Host "  -> $item" -ForegroundColor Gray
-        scp -r $localPath "${USER}@${SERVER}:${REMOTE_DIR}/"
-    }
-    else {
-        Write-Host "  [SKIP] $item no encontrado" -ForegroundColor Red
-    }
-}
-
-Write-Host "[3/4] .env.prod en el servidor (si no existe)..." -ForegroundColor Yellow
 $envBootstrap = ConvertTo-Lf @"
 cd ${REMOTE_DIR}
 if [ ! -f .env.prod ]; then
@@ -224,12 +294,44 @@ else
 fi
 "@
 
-ssh "${USER}@${SERVER}" $envBootstrap
+$mode = Get-RemoteMode
+Write-Host "Modo: $mode (destino ${USER}@${SERVER}:${REMOTE_DIR})" -ForegroundColor Cyan
 
-Write-Host "[4/4] guardas + build + up (Docker)..." -ForegroundColor Yellow
-ssh "${USER}@${SERVER}" $remoteCommand
-if ($LASTEXITCODE -ne 0) {
-    Fail "El deploy en el servidor fallo (exit $LASTEXITCODE). Revisar la salida de arriba; rollback: bash scripts/deploy-prod.sh rollback"
+if ($mode -eq "git") {
+    # El codigo ya vive en el servidor: copiar el arbol local solo ensuciaria ese checkout.
+    Write-Host "[1/3] .env.prod en el servidor (si no existe)..." -ForegroundColor Yellow
+    & ssh @sshOpts "${USER}@${SERVER}" $envBootstrap
+    Assert-NativeLastExit "el bootstrap de .env.prod"
+
+    Write-Host "[2/3] git pull + guardas + build + up (Docker)..." -ForegroundColor Yellow
+    & ssh @sshOpts "${USER}@${SERVER}" $remoteCommandGit
+    Assert-NativeLastExit "el deploy en el servidor"
+}
+else {
+    Write-Host "[1/4] Crear directorio remoto..." -ForegroundColor Yellow
+    & ssh @sshOpts "${USER}@${SERVER}" "mkdir -p ${REMOTE_DIR}"
+    Assert-NativeLastExit "la creacion del directorio remoto"
+
+    Write-Host "[2/4] Copiar artefactos..." -ForegroundColor Yellow
+    foreach ($item in $items) {
+        $localPath = Join-Path $PSScriptRoot $item
+        if (Test-Path $localPath) {
+            Write-Host "  -> $item" -ForegroundColor Gray
+            & scp @sshOpts -r $localPath "${USER}@${SERVER}:${REMOTE_DIR}/"
+            Assert-NativeLastExit "la copia de $item"
+        }
+        else {
+            Write-Host "  [SKIP] $item no encontrado" -ForegroundColor Red
+        }
+    }
+
+    Write-Host "[3/4] .env.prod en el servidor (si no existe)..." -ForegroundColor Yellow
+    & ssh @sshOpts "${USER}@${SERVER}" $envBootstrap
+    Assert-NativeLastExit "el bootstrap de .env.prod"
+
+    Write-Host "[4/4] guardas + build + up (Docker)..." -ForegroundColor Yellow
+    & ssh @sshOpts "${USER}@${SERVER}" $remoteCommandCopy
+    Assert-NativeLastExit "el deploy en el servidor"
 }
 
 Write-Host ""

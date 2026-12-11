@@ -67,11 +67,32 @@ bash scripts/deploy-prod.sh status
 
 ## Alternativa desde tu PC (`deploy.ps1` / SCP)
 
-Solo si necesitás empujar el working tree local sin pasar por Git (emergencia). Es más lento y no deja un SHA limpio.
+Útil cuando querés deployar desde Windows sin entrar al servidor. El script elige el modo solo, con un probe de sólo lectura (`[ -d <dir>/.git ]`):
 
-1. **`git pull`** en el clon local.
-2. **`.\deploy.ps1 -DryRun`** primero: corre las guardas y muestra el comando compose y el bloque que se ejecutaría en el servidor, sin tocar la red.
-3. **`.\deploy.ps1`** en PowerShell desde la raíz del repo (copia `backend/`, `frontend/`, `nginx/` y `docker-compose.prod.yml`; no copia `.git` ni el override de red Arnela).
+| Modo | Cuándo | Qué hace |
+| --- | --- | --- |
+| **git** | El directorio remoto es un checkout git (caso `homes`) | `git pull --ff-only origin main` → guarda → `up`. No copia nada. |
+| **copia** | El directorio remoto no es un checkout git (VPS con root) | `scp -r` de `backend/`, `frontend/`, `nginx/`, `docker-compose.prod.yml` → guarda → `up`. Más lento y no deja un SHA limpio. |
+
+En los dos modos la guarda corre **después** del `cd` y **antes** del `up`; en modo git, además, después del `pull` (el pull puede traer otro compose y la guarda tiene que mirar el que se va a levantar).
+
+1. **`git pull`** en el clon local (sólo importa en modo copia).
+2. **`.\deploy.ps1 -DryRun`** primero: corre las guardas y muestra los dos comandos remotos posibles, sin tocar la red.
+3. **`.\deploy.ps1`** desde la raíz del repo.
+
+Parámetros de conexión (por defecto `root@192.168.1.100` y `/DATA/AppData/gonsgarage`):
+
+```powershell
+.\deploy.ps1 -RemoteUser ggarcia -IdentityFile C:\ruta\sin\espacios\id_ed25519
+.\deploy.ps1 -Server 10.0.0.5 -RemoteUser deploy -RemoteDir /opt/gonsgarage
+.\deploy.ps1 -Copy                 # fuerza scp aunque el remoto sea un checkout git
+```
+
+- `-RemoteUser` (alias `-User`), `-Server`, `-RemoteDir`.
+- `-IdentityFile` viaja como `-i` con `IdentitiesOnly=yes`. La ruta **no puede tener espacios** (PowerShell 5.1 rompe el argumento al pasarlo a `ssh`) y se valida antes de la primera llamada de red.
+- `-Copy` fuerza el modo copia.
+
+En `homes` el usuario es `ggarcia`: `root` está denegado y no hay `sudo`; `ggarcia` es dueño del checkout y está en el grupo `docker`, así que el modo git funciona sin privilegios.
 
 `deploy.ps1` aplica **las mismas guardas** que `scripts/deploy-prod.sh` (ver la sección siguiente). `-ComposeOverride` existe sólo para casos puntuales: un valor que acople Arnela se rechaza con exit 1 antes de copiar nada.
 
