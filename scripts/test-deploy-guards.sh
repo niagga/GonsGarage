@@ -75,13 +75,25 @@ cp "$DEPLOY_PS1" ./deploy-under-test.ps1
 cat > stubs.ps1 <<'PSEOF'
 
 # --- stubs inyectados por scripts/test-deploy-guards.sh: sin red ---
+# ssh recibe los argumentos ya splateados por deploy.ps1 (puede haber -i/-o antes del
+# host), asi que el host se busca por forma usuario@host y el cuerpo es el ultimo argumento.
 function ssh { param([Parameter(ValueFromRemainingArguments = $true)][object[]]$A2)
   $n = 0
   if (Test-Path $env:STUB_LOG) { $n = @(Select-String -Path $env:STUB_LOG -Pattern '^CALL ' -ErrorAction SilentlyContinue).Count }
   $idx = $n + 1
-  [IO.File]::AppendAllText($env:STUB_LOG, "CALL $idx host=" + $A2[0] + " nargs=" + $A2.Count + "`n")
-  [IO.File]::WriteAllText($env:STUB_OUT + "/body-$idx.txt", [string]$A2[1])
-  $global:LASTEXITCODE = if ($env:STUB_FAIL -eq '1') { 7 } else { 0 } }
+  $hostIdx = -1
+  for ($i = 0; $i -lt $A2.Count; $i++) {
+    if ([string]$A2[$i] -match '^[^\s@]+@[^\s@]+$') { $hostIdx = $i }
+  }
+  $hostArg = if ($hostIdx -ge 0) { [string]$A2[$hostIdx] } else { '<sin host>' }
+  $optStr = ''
+  if ($hostIdx -gt 0) { $optStr = (0..($hostIdx - 1) | ForEach-Object { [string]$A2[$_] }) -join ' ' }
+  $body = [string]$A2[$A2.Count - 1]
+  [IO.File]::AppendAllText($env:STUB_LOG, "CALL $idx host=" + $hostArg + " opts=[" + $optStr + "] nargs=" + $A2.Count + "`n")
+  [IO.File]::WriteAllText($env:STUB_OUT + "/body-$idx.txt", $body)
+  $global:LASTEXITCODE = if ($env:STUB_FAIL -eq '1') { 7 } else { 0 }
+  # Server cuyo directorio remoto SI es un checkout git (probe: [ -d DIR/.git ]).
+  if ($env:STUB_GIT -eq '1' -and $body -match '\.git') { Write-Output 'GONS_GIT' } }
 
 function scp { param([Parameter(ValueFromRemainingArguments = $true)][object[]]$A2)
   [IO.File]::AppendAllText($env:STUB_LOG, "SCP " + ($A2 -join ' ') + "`n")
@@ -106,10 +118,12 @@ run_ps ./deploy-under-test.ps1 > out.txt 2>&1
 chk 0 $? "deploy completo con guarda OK"
 SSH_CALLS=$(grep -c '^CALL ' "$STUB_LOG" || true)
 SCP_CALLS=$(grep -c '^SCP ' "$STUB_LOG" || true)
-chk 3 "$SSH_CALLS" "llamadas ssh (mkdir, .env.prod, guarda+up)"
+# 4 llamadas: probe del modo de deploy, mkdir, .env.prod, guarda+up. El probe es de solo
+# lectura; si el server tuviera un checkout git el modo cambia (ver sección 12).
+chk 4 "$SSH_CALLS" "llamadas ssh (probe, mkdir, .env.prod, guarda+up)"
 echo "        scp: $SCP_CALLS (0 si no hay artefactos locales en el sandbox)"
 
-REMOTE_CMD="$(cat "$WORK/body-3.txt" 2>/dev/null || true)"
+REMOTE_CMD="$(cat "$WORK/body-4.txt" 2>/dev/null || true)"
 if [ -z "$REMOTE_CMD" ]; then
   bad "se capturó el comando remoto (guarda + up)"
 else
@@ -264,7 +278,7 @@ OUT_FAIL=$(run_ps ./deploy-under-test.ps1 2>&1)
 CODE_FAIL=$?
 unset STUB_FAIL
 chk 1 "$CODE_FAIL" "exit code distinto de cero"
-if printf '%s\n' "$OUT_FAIL" | grep -q "El deploy en el servidor fallo (exit 7)"; then
+if printf '%s\n' "$OUT_FAIL" | grep -q "fallo (exit 7)"; then
   ok "mensaje de fallo con el exit real del servidor"
 else
   bad "mensaje de fallo ausente o sin el exit del servidor"
@@ -280,12 +294,96 @@ mkdir -p "$STUB_OUT"
 : > "$STUB_LOG"
 run_ps ./deploy-crlf.ps1 > /dev/null 2>&1
 chk 0 $? "corre desde un archivo CRLF"
-if [ -s "$STUB_OUT/body-3.txt" ]; then
-  CR2=$(tr -cd '\r' < "$STUB_OUT/body-3.txt" | wc -c | tr -d ' ')
+if [ -s "$STUB_OUT/body-4.txt" ]; then
+  CR2=$(tr -cd '\r' < "$STUB_OUT/body-4.txt" | wc -c | tr -d ' ')
   chk 0 "$CR2" "sin CR pese al archivo CRLF"
 else
   bad "se capturó el comando remoto desde CRLF"
 fi
+
+echo
+echo "== 11. Parametros de conexion: -RemoteUser, -RemoteDir, -IdentityFile =="
+KEY="$WORK/id_test"
+printf 'stub\n' > "$KEY"
+export STUB_LOG="$WORK/log-param.txt"
+export STUB_OUT="$WORK/param"
+mkdir -p "$STUB_OUT"
+: > "$STUB_LOG"
+# MSYS2_ARG_CONV_EXCL evita que Git Bash convierta /srv/gonsgarage en C:/Program Files/Git/srv/...
+# al pasarlo a powershell.exe (en Linux la variable se ignora y el path viaja tal cual).
+MSYS2_ARG_CONV_EXCL='/srv' run_ps ./deploy-under-test.ps1 -RemoteUser ggarcia -IdentityFile "$KEY" -RemoteDir /srv/gonsgarage > out-param.txt 2>&1
+chk 0 $? "deploy con usuario, directorio y clave propios"
+if grep -q 'host=ggarcia@192.168.1.100' "$STUB_LOG"; then
+  ok "el destino usa -RemoteUser"
+else
+  bad "el destino usa -RemoteUser" "$(grep -m1 '^CALL ' "$STUB_LOG" || echo 'sin llamadas')"
+fi
+if grep -qE -- '-i .*id_test' "$STUB_LOG"; then
+  ok "la clave viaja como -i (IdentitiesOnly)"
+else
+  bad "la clave viaja como -i" "$(grep -m1 '^CALL ' "$STUB_LOG" || echo 'sin llamadas')"
+fi
+PCMD="$(cat "$STUB_OUT/body-4.txt" 2>/dev/null || true)"
+PCD="$(printf '%s\n' "$PCMD" | sed -n '1p')"
+if [ "$PCD" = "cd /srv/gonsgarage" ]; then
+  ok "-RemoteDir entra en el cd remoto"
+else
+  bad "-RemoteDir entra en el cd remoto" "linea 1: [$PCD]"
+fi
+
+# Las guardas locales de la clave tienen que cortar antes de intentar red.
+run_ps ./deploy-under-test.ps1 -IdentityFile "$WORK/no-existe" > /dev/null 2>&1
+chk 1 $? "clave inexistente se rechaza sin tocar la red"
+run_ps ./deploy-under-test.ps1 -IdentityFile "$WORK/con espacio" > /dev/null 2>&1
+chk 1 $? "clave con espacios se rechaza sin tocar la red"
+
+echo
+echo "== 12. Modo git: git pull en vez de scp =="
+# STUB_GIT=1 hace que el probe del checkout git responda que si.
+export STUB_GIT=1
+export STUB_LOG="$WORK/log-git.txt"
+export STUB_OUT="$WORK/git"
+mkdir -p "$STUB_OUT"
+: > "$STUB_LOG"
+run_ps ./deploy-under-test.ps1 -RemoteUser ggarcia -IdentityFile "$KEY" > out-git.txt 2>&1
+chk 0 $? "deploy en modo git con stubs"
+GSCP=$(grep -c '^SCP ' "$STUB_LOG" || true)
+chk 0 "$GSCP" "sin scp cuando el directorio remoto es un checkout git"
+GCALLS=$(grep -c '^CALL ' "$STUB_LOG" || true)
+chk 3 "$GCALLS" "llamadas ssh en modo git (probe, .env.prod, pull+guarda+up)"
+GBODY="$(cat "$STUB_OUT/body-3.txt" 2>/dev/null || true)"
+PULL_LINE=$(printf '%s\n' "$GBODY" | grep -n '^git pull --ff-only origin main$' | head -1 | cut -d: -f1)
+GG_LINE=$(printf '%s\n' "$GBODY" | grep -n 'no declara el servicio postgres' | head -1 | cut -d: -f1)
+if [ -n "$PULL_LINE" ] && [ -n "$GG_LINE" ] && [ "$PULL_LINE" -lt "$GG_LINE" ]; then
+  ok "git pull (línea $PULL_LINE) antes de la guarda (línea $GG_LINE)"
+else
+  bad "git pull antes de la guarda" "pull=$PULL_LINE guarda=$GG_LINE - el pull puede traer otro compose"
+fi
+G2=$(printf '%s\n' "$GBODY" | sed -n '2p')
+if [ "$G2" = 'set -eu' ]; then
+  ok "set -eu en la línea 2 también en modo git"
+else
+  bad "set -eu en la línea 2 (modo git)" "linea 2: [$G2]"
+fi
+GDQ=$(printf '%s' "$GBODY" | tr -cd '"' | wc -c | tr -d ' ')
+chk 0 "$GDQ" "sin comillas dobles en el comando de modo git"
+
+# -Copy fuerza el modo copia aunque el remoto sea un checkout git (sin probe).
+export STUB_LOG="$WORK/log-git-copy.txt"
+export STUB_OUT="$WORK/git-copy"
+mkdir -p "$STUB_OUT"
+: > "$STUB_LOG"
+run_ps ./deploy-under-test.ps1 -Copy -ComposeOverride extra.yml -RemoteUser ggarcia -IdentityFile "$KEY" > /dev/null 2>&1
+chk 0 $? "-Copy fuerza el modo copia"
+CCALLS=$(grep -c '^CALL ' "$STUB_LOG" || true)
+chk 3 "$CCALLS" "llamadas ssh con -Copy (sin probe: mkdir, .env.prod, guarda+up)"
+CSCP=$(grep -c '^SCP ' "$STUB_LOG" || true)
+if [ "$CSCP" -gt 0 ]; then
+  ok "-Copy copia artefactos por scp ($CSCP)"
+else
+  bad "-Copy copia artefactos por scp" "0 llamadas scp"
+fi
+unset STUB_GIT
 
 echo
 echo "== 10. Paridad estática con scripts/deploy-prod.sh =="
