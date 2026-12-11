@@ -120,3 +120,19 @@ jobs:
         run: pnpm build
         env:
           NEXT_PUBLIC_API_URL: http://localhost:8080
+
+  deploy-guards:
+    name: Deploy guards (deploy.ps1, offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show PowerShell version
+        run: pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+
+      # scripts/test-deploy-guards.sh stubea ssh/scp dentro de una copia de deploy.ps1:
+      # no abre red, sólo lee lo que se habría enviado al servidor.
+      - name: Run the offline guard suite
+        env:
+          PW: pwsh
+        run: bash scripts/test-deploy-guards.sh

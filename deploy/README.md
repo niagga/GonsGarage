@@ -87,6 +87,8 @@ Tras el cutover **P0-T1**, GonsGarage PROD usa su propio servicio `postgres` en 
 
 `deploy.ps1` valida el override en tu máquina (guarda local) y además ejecuta la guarda de `.env.prod` y del compose **en el servidor antes de cada `up`**; si algo no cumple, el deploy no se aplica.
 
+Las guardas de `deploy.ps1` tienen una suite offline versionada, `scripts/test-deploy-guards.sh`: stubea `ssh`/`scp` dentro de una copia del script, así que no abre red y sólo lee lo que se habría enviado al servidor. Corre en CI en cada push y pull request (job `deploy-guards`).
+
 El fichero `docker-compose.prod.arnela-network.yml` queda como **legado**: no se copia al servidor y no hay camino soportado que lo use en producción. Si `.env.prod` todavía apunta a `arnela-postgres`, el primer paso es el cutover de `DATABASE_URL` al servicio `postgres`; el incidente y su contexto están en [mvp-next-steps](../docs/mvp-next-steps.md#incidente-dns-arnela-postgres).
 
 ## Paridad Arnela (checklist histórico)
